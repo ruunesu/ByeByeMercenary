@@ -1,0 +1,168 @@
+# v<W.X.Y.Z> 形式のタグをトリガーとしてリリースビルドを行い、
+# latest.zip を GitHub Releases にアップロードし、
+# ハブリポ（ruunesu/XIVPlugin）の repo.json を自動更新して master に push するワークフロー。
+name: Release
+
+on:
+  push:
+    tags:
+      # v<W.X.Y.Z> 形式のタグのみ発火させる
+      - 'v*'
+
+jobs:
+  release:
+    runs-on: windows-2022
+
+    permissions:
+      # リリース作成のために write 権限が必要
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # タグ名から version を抽出する
+      # v<W.X.Y.Z> 形式でない場合はエラーで停止する
+      - name: Parse tag
+        id: parse_tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          Write-Host "Tag: $tag"
+
+          # 正規表現でタグ形式を検証する
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+\.\d+)$') {
+            Write-Error "Tag '$tag' does not match the required format 'v<W.X.Y.Z>'."
+            exit 1
+          }
+
+          $version = $Matches[1]
+          Write-Host "Version: $version"
+
+          # 後続ステップで参照できるように出力する
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      # Dalamud 参照アセンブリを XIVLauncher dev フォルダに展開する
+      - name: Download Dalamud
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://goatcorp.github.io/dalamud-distrib/latest.zip -OutFile latest.zip
+          Expand-Archive -Force latest.zip "$env:AppData\XIVLauncher\addon\Hooks\dev"
+
+      # csproj の <Version> がタグの version と一致しているか検証する
+      # 不一致の場合はエラーで停止してリリースを防ぐ
+      - name: Validate csproj version
+        shell: pwsh
+        run: |
+          $expectedVersion = "${{ steps.parse_tag.outputs.version }}"
+          $csprojPath = "./ByeByeMercenary/ByeByeMercenary.csproj"
+
+          [xml]$csproj = Get-Content $csprojPath
+          $csprojVersion = $csproj.Project.PropertyGroup.Version
+
+          Write-Host "Expected version (from tag): $expectedVersion"
+          Write-Host "csproj version:              $csprojVersion"
+
+          if ($csprojVersion -ne $expectedVersion) {
+            Write-Error "Version mismatch: tag says '$expectedVersion' but csproj says '$csprojVersion'. Update <Version> in the csproj before tagging."
+            exit 1
+          }
+
+          Write-Host "Version check passed."
+
+      # sln 経由でビルドする。sln が Platform=x64 を指定しているので
+      # 出力先が bin/x64/Release/ になり DalamudPackager の latest.zip が
+      # ./ByeByeMercenary/bin/x64/Release/ByeByeMercenary/latest.zip に置かれる。
+      - name: Build with dotnet
+        shell: pwsh
+        run: |
+          dotnet build ./ByeByeMercenary.sln --configuration Release
+
+      # 当該タグの GitHub Release を作成して latest.zip を添付する
+      # 添付ファイルが見つからない場合は明示的に失敗させる
+      - name: Create GitHub Release and upload artifact
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: ./ByeByeMercenary/bin/x64/Release/ByeByeMercenary/latest.zip
+
+      # ハブリポをチェックアウトして repo.json を更新する
+      - name: Checkout hub repo
+        uses: actions/checkout@v5
+        with:
+          repository: ruunesu/XIVPlugin
+          token: ${{ secrets.HUB_TOKEN }}
+          path: hub
+          ref: master
+
+      # hub/repo.json の ByeByeMercenary エントリを新バージョンの URL に書き換える
+      - name: Update hub repo.json
+        shell: pwsh
+        run: |
+          $version = "${{ steps.parse_tag.outputs.version }}"
+          $tag     = "${{ github.ref_name }}"
+
+          $downloadUrl = "https://github.com/ruunesu/ByeByeMercenary/releases/download/$tag/latest.zip"
+          Write-Host "Download URL: $downloadUrl"
+
+          $repoJsonPath = "./hub/repo.json"
+          # @(...) で常に配列として扱う（1 要素配列が PSCustomObject に
+          # アンラップされて配列形式が崩れるのを防ぐ）
+          $entries = @(Get-Content $repoJsonPath -Raw | ConvertFrom-Json)
+
+          # InternalName が ByeByeMercenary のエントリを検索する
+          $entry = $entries | Where-Object { $_.InternalName -eq "ByeByeMercenary" }
+          if ($null -eq $entry) {
+            Write-Error "No entry with InternalName 'ByeByeMercenary' found in repo.json."
+            exit 1
+          }
+
+          # 該当エントリの各フィールドを更新する
+          $entry.AssemblyVersion     = $version
+          $entry.DownloadLinkInstall = $downloadUrl
+          $entry.DownloadLinkUpdate  = $downloadUrl
+          $entry.DownloadLinkTesting = $downloadUrl
+
+          # パイプ経由で -AsArray を組み合わせると、要素数に依らず
+          # 配列形式 [{...}] が出力される。-InputObject と -AsArray を
+          # 併用するとスカラ扱いの配列がさらに [] でラップされて
+          # 二重配列になるため、必ずパイプ経由で渡す。
+          # BOM 無し UTF-8 で書き出す
+          $json = $entries | ConvertTo-Json -Depth 10 -AsArray
+          [System.IO.File]::WriteAllText(
+            (Resolve-Path $repoJsonPath).Path,
+            $json,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          Write-Host "hub/repo.json updated."
+
+      # 差分があれば github-actions[bot] 名義でコミットして master に push する
+      - name: Commit and push to hub
+        shell: pwsh
+        run: |
+          $version = "${{ steps.parse_tag.outputs.version }}"
+
+          Set-Location hub
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add repo.json
+
+          # 差分がある場合のみコミットする（差分なしはスキップ）
+          $status = git status --porcelain repo.json
+          if ([string]::IsNullOrWhiteSpace($status)) {
+            Write-Host "No changes in repo.json. Skipping commit."
+          } else {
+            git commit -m "chore: bump ByeByeMercenary to $version [skip ci]"
+            git push origin HEAD:master
+            Write-Host "hub/repo.json committed and pushed."
+          }

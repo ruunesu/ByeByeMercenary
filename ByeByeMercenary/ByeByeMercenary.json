@@ -1,0 +1,11 @@
+{
+  "Author": "ruunesu",
+  "Name": "Bye Bye Mercenary",
+  "InternalName": "ByeByeMercenary",
+  "AssemblyVersion": "0.1.0.0",
+  "Punchline": "Hide Party Finder listings whose comments match your blacklist.",
+  "Description": "Hides standard Party Finder listings whose comment matches user-defined patterns (plain text or regex). Useful for filtering out RMT/mercenary advertisements. Open the settings window with /bbm. Filtering is client-side only.",
+  "ApplicableVersion": "any",
+  "RepoUrl": "https://github.com/ruunesu/ByeByeMercenary",
+  "Tags": ["party finder", "filter", "blacklist", "utility"]
+}
